@@ -217,7 +217,6 @@ class _AppRootControllerState extends State<AppRootController> {
     }
   }
 
-  // ★新機能：緊急SOSを発信（最新GPSを取得して保護者と先生へ即時通報！）
   Future<void> _sendSosAlert(String studentId, String studentName) async {
     final timeStr = _getCurrentTimeStr();
     final todayStr = _getTodayDateStr();
@@ -267,7 +266,6 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('🚨 緊急SOSを保護者と先生へ送信しました！安全な場所へ移動してください！', Colors.red.shade800);
   }
 
-  // ★新機能：SOSの解除（安全確認完了）
   Future<void> _resolveSosAlert(String studentId, String studentName, String resolvedBy) async {
     final timeStr = _getCurrentTimeStr();
     final todayStr = _getTodayDateStr();
@@ -2145,7 +2143,6 @@ class TeacherHomeScreen extends StatefulWidget {
 class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
   String _filter = 'すべて';
 
-  // ★先生がSOS発信中の生徒の正確な居場所を地図で確認するポップアップ
   void _showSosLocationMapDialog(BuildContext context, Map<String, dynamic> student) {
     final String name = student['name'] ?? '';
     final String docId = student['number'].toString();
@@ -2663,8 +2660,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
             ),
           ),
         ),
-
-        // ★SOS緊急警報エリア（SOS発信中の生徒がいれば最上部に真っ赤な緊急ボックスを表示！）
         if (sosStudents.isNotEmpty)
           Container(
             width: double.infinity,
@@ -2719,7 +2714,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
               ],
             ),
           ),
-
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: SingleChildScrollView(
