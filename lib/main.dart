@@ -47,9 +47,6 @@ class SchoolPhoneApp extends StatelessWidget {
   }
 }
 
-// ==========================================
-// アプリ全体のルーター ＆ バックグラウンド自動GPS追跡エンジン
-// ==========================================
 class AppRootController extends StatefulWidget {
   const AppRootController({super.key});
 
@@ -60,12 +57,13 @@ class AppRootController extends StatefulWidget {
 class _AppRootControllerState extends State<AppRootController> {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
 
-  String _currentAppMode = 'none'; // 'none', 'student', 'parent', 'teacher'
+  String _currentAppMode = 'none';
   String _loggedInStudentId = '1';
 
   StreamSubscription<Position>? _positionStreamSub;
   StreamSubscription<DocumentSnapshot>? _remoteRequestSub;
   Timer? _periodicGpsTimer;
+  Timer? _dailyCheckTimer;
 
   double _schoolLat = 35.681236;
   double _schoolLng = 139.767125;
@@ -75,19 +73,34 @@ class _AppRootControllerState extends State<AppRootController> {
   @override
   void initState() {
     super.initState();
-    _initializeDefaultData();
+    _initializeAndCheckDailyReset();
+    _dailyCheckTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _checkAndPerformAutoDailyReset();
+    });
   }
 
   @override
   void dispose() {
     _stopAutoGpsTracking();
+    _dailyCheckTimer?.cancel();
     super.dispose();
   }
 
-  Future<void> _initializeDefaultData() async {
+  String _getTodayDateStr() {
+    final now = DateTime.now();
+    return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  String _getCurrentTimeStr() {
+    final now = TimeOfDay.now();
+    return '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _initializeAndCheckDailyReset() async {
     try {
       final snapshot = await _db.collection('students').get();
       if (snapshot.docs.isEmpty) {
+        final todayStr = _getTodayDateStr();
         final initialStudents = [
           {
             'number': '1',
@@ -148,18 +161,55 @@ class _AppRootControllerState extends State<AppRootController> {
         for (var s in initialStudents) {
           await _db.collection('students').doc(s['number'].toString()).set(s);
         }
+        await _db.collection('system').doc('daily_reset').set({'lastResetDate': todayStr});
+      } else {
+        await _checkAndPerformAutoDailyReset();
       }
     } catch (e) {
-      debugPrint('初期データ作成エラー: $e');
+      debugPrint('初期化・自動リセット確認エラー: $e');
     }
   }
 
-  String _getCurrentTimeStr() {
-    final now = TimeOfDay.now();
-    return '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+  Future<void> _checkAndPerformAutoDailyReset({bool forceReset = false}) async {
+    try {
+      final todayStr = _getTodayDateStr();
+      final sysRef = _db.collection('system').doc('daily_reset');
+      final sysSnap = await sysRef.get();
+
+      final String lastResetDate = sysSnap.exists ? (sysSnap.data()?['lastResetDate'] ?? '') : '';
+
+      if (lastResetDate != todayStr || forceReset) {
+        await sysRef.set({
+          'lastResetDate': todayStr,
+          'resetTime': _getCurrentTimeStr(),
+        });
+
+        final studentsSnap = await _db.collection('students').get();
+        for (var doc in studentsSnap.docs) {
+          await doc.reference.update({
+            'status': '未提出',
+            'gpsStatus': '登校前・登校中',
+            'updatedAt': '--:--',
+          });
+        }
+
+        final notesSnap = await _db.collection('notifications').get();
+        for (var doc in notesSnap.docs) {
+          final data = doc.data();
+          if (forceReset || data['date'] != todayStr) {
+            await doc.reference.delete();
+          }
+        }
+
+        if (mounted && forceReset) {
+          _showCustomSnackBar('🌅 朝の日次リセットを実行しました（全員を未提出にし、通知履歴を本日分にクリアしました）', Colors.indigo);
+        }
+      }
+    } catch (e) {
+      debugPrint('日次自動リセットエラー: $e');
+    }
   }
 
-  // 生徒アプリ起動時の自動GPSトラッキング
   Future<void> _startAutoGpsTracking(String studentId, String studentName) async {
     _stopAutoGpsTracking();
 
@@ -255,6 +305,7 @@ class _AppRootControllerState extends State<AppRootController> {
       newGpsStatus = isArrived ? '学校到着済' : '登校中（学校まで ${distance.toInt()}m）';
     }
     final String timeStr = _getCurrentTimeStr();
+    final String todayStr = _getTodayDateStr();
 
     await _db.collection('students').doc(studentId).update({
       'lat': pos.latitude,
@@ -279,13 +330,13 @@ class _AppRootControllerState extends State<AppRootController> {
             : '学校エリア（半径150m以内）に到着しました',
         'subtitle': '緯度:${pos.latitude.toStringAsFixed(4)}, 経度:${pos.longitude.toStringAsFixed(4)} (学校距離${distance.toInt()}m)',
         'time': timeStr,
+        'date': todayStr,
         'type': isArrived ? 'school' : 'walk',
         'createdAt': FieldValue.serverTimestamp(),
       });
     }
   }
 
-  // 保護者：リモート測位
   Future<void> _parentTriggerLocationCheck(String studentId, String studentName) async {
     final timeStr = _getCurrentTimeStr();
     await _db.collection('students').doc(studentId).update({'requestLocationUpdate': true});
@@ -305,7 +356,6 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('📡 $studentName の最新GPS位置を測位しました！（時間: $timeStr）', const Color(0xFF0F766E));
   }
 
-  // ★新機能③：学校の場所（緯度・経度）を設定・変更する処理（現在地または手入力）
   Future<void> _updateSchoolLocation(double newLat, double newLng, String schoolName) async {
     _schoolLat = newLat;
     _schoolLng = newLng;
@@ -337,9 +387,9 @@ class _AppRootControllerState extends State<AppRootController> {
     });
   }
 
-  // 生徒：朝のスマホ預け入れ（提出済）
   Future<void> _submitPhone(String studentId, String studentName, String scannedCode) async {
     final timeStr = _getCurrentTimeStr();
+    final todayStr = _getTodayDateStr();
     await _db.collection('students').doc(studentId).update({
       'status': '提出済',
       'gpsStatus': '学校到着済',
@@ -351,6 +401,7 @@ class _AppRootControllerState extends State<AppRootController> {
       'title': '教室でスマホを預け入れました',
       'subtitle': 'QRスキャン完了 (コード: $scannedCode)',
       'time': timeStr,
+      'date': todayStr,
       'type': 'check',
       'createdAt': FieldValue.serverTimestamp(),
     });
@@ -358,9 +409,9 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('✅ 預け入れ完了！先生と保護者に通知しました', Colors.teal.shade700);
   }
 
-  // ★新機能①：下校時のスマホ返却（受け取り）処理！
   Future<void> _returnPhoneForDismissal(String studentId, String studentName) async {
     final timeStr = _getCurrentTimeStr();
+    final todayStr = _getTodayDateStr();
     await _db.collection('students').doc(studentId).update({
       'status': '返却済',
       'gpsStatus': '下校中（学校出発）',
@@ -372,6 +423,7 @@ class _AppRootControllerState extends State<AppRootController> {
       'title': 'スマホを受け取り、下校を開始しました',
       'subtitle': '放課後チェックアウト完了・下校GPS見守り中',
       'time': timeStr,
+      'date': todayStr,
       'type': 'return',
       'createdAt': FieldValue.serverTimestamp(),
     });
@@ -379,9 +431,9 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('🎒 スマホ受け取り完了！気をつけて下校してください（保護者に通知しました）', Colors.deepOrange);
   }
 
-  // 保護者：持参なし連絡
   Future<void> _reportNoPhone(String studentId, String studentName) async {
     final timeStr = _getCurrentTimeStr();
+    final todayStr = _getTodayDateStr();
     await _db.collection('students').doc(studentId).update({
       'status': '本日持参なし',
       'updatedAt': timeStr,
@@ -392,6 +444,7 @@ class _AppRootControllerState extends State<AppRootController> {
       'title': '保護者より「本日持参なし」の連絡',
       'subtitle': '教員用ダッシュボードへ反映済',
       'time': timeStr,
+      'date': todayStr,
       'type': 'nophone',
       'createdAt': FieldValue.serverTimestamp(),
     });
@@ -399,7 +452,6 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('✉️ 学校へ「本日持参なし」と連絡しました', Colors.green.shade700);
   }
 
-  // 教員：個別ステータス変更
   Future<void> _changeStudentStatus(String docId, String newStatus) async {
     final Map<String, dynamic> updates = {
       'status': newStatus,
@@ -411,21 +463,6 @@ class _AppRootControllerState extends State<AppRootController> {
     await _db.collection('students').doc(docId).update(updates);
   }
 
-  // 教員：朝の全員一括リセット
-  Future<void> _resetAllStudents() async {
-    final snapshot = await _db.collection('students').get();
-    for (var doc in snapshot.docs) {
-      await doc.reference.update({
-        'status': '未提出',
-        'gpsStatus': '登校中（自宅エリア出発済）',
-        'updatedAt': _getCurrentTimeStr(),
-      });
-    }
-    if (!mounted) return;
-    _showCustomSnackBar('🔄 新しい朝：全員を「未提出」にリセットしました', Colors.indigo);
-  }
-
-  // ★新機能①：教員が放課後に「提出済」の生徒全員へ一括返却する処理
   Future<void> _returnAllSubmittedPhones() async {
     final timeStr = _getCurrentTimeStr();
     final snapshot = await _db.collection('students').get();
@@ -445,7 +482,6 @@ class _AppRootControllerState extends State<AppRootController> {
     _showCustomSnackBar('🎒 提出済だった $count名 全員を「返却済（下校中）」にしました！', Colors.deepOrange);
   }
 
-  // ★新機能②：教員による生徒名簿の追加・編集・削除処理
   Future<void> _addOrUpdateStudent(String number, String name) async {
     final docRef = _db.collection('students').doc(number);
     final docSnap = await docRef.get();
@@ -490,6 +526,8 @@ class _AppRootControllerState extends State<AppRootController> {
 
   @override
   Widget build(BuildContext context) {
+    final todayStr = _getTodayDateStr();
+
     return StreamBuilder<QuerySnapshot>(
       stream: _db.collection('students').snapshots(),
       builder: (context, studentSnapshot) {
@@ -502,7 +540,6 @@ class _AppRootControllerState extends State<AppRootController> {
 
         final docs = studentSnapshot.data!.docs;
         final students = docs.map((d) => d.data() as Map<String, dynamic>).toList();
-        // 出席番号を数値順に綺麗に並べる（1, 2, 3... 10）
         students.sort((a, b) {
           final int numA = int.tryParse(a['number'].toString()) ?? 999;
           final int numB = int.tryParse(b['number'].toString()) ?? 999;
@@ -528,6 +565,7 @@ class _AppRootControllerState extends State<AppRootController> {
         } else if (_currentAppMode == 'parent') {
           activeScreen = ParentHomeScreen(
             student: currentStudent,
+            todayDateStr: todayStr,
             db: _db,
             onReportNoPhone: () => _reportNoPhone(_loggedInStudentId, currentName),
             onTriggerRemoteGps: () => _parentTriggerLocationCheck(_loggedInStudentId, currentName),
@@ -537,8 +575,9 @@ class _AppRootControllerState extends State<AppRootController> {
         } else if (_currentAppMode == 'teacher') {
           activeScreen = TeacherHomeScreen(
             students: students,
+            todayDateStr: todayStr,
             onStatusChanged: _changeStudentStatus,
-            onResetAll: _resetAllStudents,
+            onForceDailyReset: () => _checkAndPerformAutoDailyReset(forceReset: true),
             onReturnAllSubmitted: _returnAllSubmittedPhones,
             onAddOrUpdateStudent: _addOrUpdateStudent,
             onDeleteStudent: _deleteStudent,
@@ -589,9 +628,6 @@ class _AppRootControllerState extends State<AppRootController> {
   }
 }
 
-// ==========================================
-// 起動ポータル＆ログイン画面
-// ==========================================
 class AppLauncherPortalScreen extends StatelessWidget {
   final List<Map<String, dynamic>> students;
   final Function(String, String) onLoginStudent;
@@ -786,7 +822,7 @@ class AppLauncherPortalScreen extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               const Text(
-                'ご利用になる専用アプリを選択してください。\n生徒・保護者・先生ごとに画面が完全に独立しています。',
+                'ご利用になる専用アプリを選択してください。\n毎朝0:00に提出状況と通知履歴が自動リセットされます。',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: Colors.black54, height: 1.5),
               ),
@@ -801,7 +837,7 @@ class AppLauncherPortalScreen extends StatelessWidget {
               const SizedBox(height: 16),
               _buildAppSelectCard(
                 title: '保護者用アプリ',
-                subtitle: 'リアルタイム見守りマップ（地図）・リモート位置測位',
+                subtitle: 'リアルタイム見守りマップ（地図）・本日の通知履歴',
                 icon: Icons.family_restroom_rounded,
                 gradientColors: const [Color(0xFF0F766E), Color(0xFF14B8A6)],
                 badgeText: '地図搭載',
@@ -810,7 +846,7 @@ class AppLauncherPortalScreen extends StatelessWidget {
               const SizedBox(height: 16),
               _buildAppSelectCard(
                 title: '教員用 管理システム',
-                subtitle: 'リアルタイム提出状況・名簿編集・学校位置の設定',
+                subtitle: '毎朝自動リセット・名簿編集・学校位置の設定',
                 icon: Icons.admin_panel_settings_rounded,
                 gradientColors: const [Color(0xFF4C1D95), Color(0xFF7C3AED)],
                 badgeText: '要暗証番号',
@@ -891,9 +927,6 @@ class AppLauncherPortalScreen extends StatelessWidget {
   }
 }
 
-// ==========================================
-// 1. 生徒専用アプリ画面（★新機能①：下校時のスマホ返却機能つき！）
-// ==========================================
 class StudentHomeScreen extends StatelessWidget {
   final Map<String, dynamic> student;
   final bool isAutoTracking;
@@ -1016,7 +1049,6 @@ class StudentHomeScreen extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // ステータスカード
                 Container(
                   padding: const EdgeInsets.all(22),
                   decoration: BoxDecoration(
@@ -1051,8 +1083,6 @@ class StudentHomeScreen extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 18),
-
-                // 自動GPS見守りセンサーカード（4ステップ：自宅出発 ➔ 登校中 ➔ 学校到着 ➔ 下校中）
                 Container(
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
@@ -1121,8 +1151,6 @@ class StudentHomeScreen extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 24),
-
-                // ★ステータスに応じて「朝の預け入れボタン」と「帰りの返却受け取りボタン」を切り替え！
                 if (status == '提出済') ...[
                   Container(
                     decoration: BoxDecoration(
@@ -1218,9 +1246,6 @@ class StudentHomeScreen extends StatelessWidget {
   }
 }
 
-// ==========================================
-// 本物のカメラでQRを読み取る画面（預け入れ＆返却両対応）
-// ==========================================
 class RealQrScannerScreen extends StatefulWidget {
   final bool isReturning;
   const RealQrScannerScreen({super.key, this.isReturning = false});
@@ -1332,11 +1357,9 @@ class _RealQrScannerScreenState extends State<RealQrScannerScreen> {
   }
 }
 
-// ==========================================
-// 2. 保護者専用アプリ画面（リアルタイム見守りマップ＆リモート測位）
-// ==========================================
 class ParentHomeScreen extends StatefulWidget {
   final Map<String, dynamic> student;
+  final String todayDateStr;
   final FirebaseFirestore db;
   final VoidCallback onReportNoPhone;
   final VoidCallback onTriggerRemoteGps;
@@ -1346,6 +1369,7 @@ class ParentHomeScreen extends StatefulWidget {
   const ParentHomeScreen({
     super.key,
     required this.student,
+    required this.todayDateStr,
     required this.db,
     required this.onReportNoPhone,
     required this.onTriggerRemoteGps,
@@ -1477,7 +1501,6 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // リアルタイム見守りマップカード
                 Container(
                   decoration: BoxDecoration(
                     color: Colors.white,
@@ -1624,7 +1647,13 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                   children: [
                     const Icon(Icons.history_rounded, size: 20, color: Color(0xFF0F766E)),
                     const SizedBox(width: 6),
-                    Text('$studentName の本日の通知履歴', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                    Text('$studentName の本日 (${widget.todayDateStr}) の履歴', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
+                    const Spacer(),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(color: Colors.teal.shade50, borderRadius: BorderRadius.circular(8)),
+                      child: const Text('毎日0:00自動リセット', style: TextStyle(fontSize: 10, color: Color(0xFF0F766E), fontWeight: FontWeight.bold)),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -1643,19 +1672,28 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                     builder: (context, snapshot) {
                       if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
                       final allNotes = snapshot.data!.docs;
-                      final myChildNotes = allNotes.where((doc) {
+
+                      final myChildTodayNotes = allNotes.where((doc) {
                         final data = doc.data() as Map<String, dynamic>;
-                        return data['studentName'] == null || data['studentName'] == studentName;
+                        final bool isMyChild = data['studentName'] == null || data['studentName'] == studentName;
+                        final bool isToday = data['date'] == widget.todayDateStr;
+                        return isMyChild && isToday;
                       }).toList();
 
-                      if (myChildNotes.isEmpty) {
-                        return Center(child: Text('$studentName の通知履歴はまだありません', style: const TextStyle(fontSize: 12, color: Colors.grey)));
+                      if (myChildTodayNotes.isEmpty) {
+                        return Center(
+                          child: Text(
+                            '本日 (${widget.todayDateStr}) の通知履歴はまだありません\n（前日以前の履歴は自動リセットされました）',
+                            style: const TextStyle(fontSize: 12, color: Colors.grey),
+                            textAlign: TextAlign.center,
+                          ),
+                        );
                       }
                       return ListView.builder(
-                        itemCount: myChildNotes.length,
+                        itemCount: myChildTodayNotes.length,
                         itemBuilder: (context, index) {
-                          final note = myChildNotes[index].data() as Map<String, dynamic>;
-                          return _buildTimelineItem(note, index == myChildNotes.length - 1);
+                          final note = myChildTodayNotes[index].data() as Map<String, dynamic>;
+                          return _buildTimelineItem(note, index == myChildTodayNotes.length - 1);
                         },
                       );
                     },
@@ -1753,13 +1791,11 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
   }
 }
 
-// ==========================================
-// 3. ★教員専用管理ダッシュボード（①返却管理・②名簿追加編集・③学校位置設定すべて搭載！）
-// ==========================================
 class TeacherHomeScreen extends StatefulWidget {
   final List<Map<String, dynamic>> students;
+  final String todayDateStr;
   final Function(String, String) onStatusChanged;
-  final VoidCallback onResetAll;
+  final VoidCallback onForceDailyReset;
   final VoidCallback onReturnAllSubmitted;
   final Function(String, String) onAddOrUpdateStudent;
   final Function(String, String) onDeleteStudent;
@@ -1770,8 +1806,9 @@ class TeacherHomeScreen extends StatefulWidget {
   const TeacherHomeScreen({
     super.key,
     required this.students,
+    required this.todayDateStr,
     required this.onStatusChanged,
-    required this.onResetAll,
+    required this.onForceDailyReset,
     required this.onReturnAllSubmitted,
     required this.onAddOrUpdateStudent,
     required this.onDeleteStudent,
@@ -1787,7 +1824,6 @@ class TeacherHomeScreen extends StatefulWidget {
 class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
   String _filter = 'すべて';
 
-  // 教室QRコード表示ダイアログ
   void _showClassroomQrDialog(BuildContext context) {
     showDialog(
       context: context,
@@ -1863,7 +1899,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
     );
   }
 
-  // ★新機能②：生徒名簿の追加・編集ダイアログ
   void _showAddOrEditStudentDialog(BuildContext context, {String? initialNumber, String? initialName}) {
     final bool isEditing = initialNumber != null;
     final nextNum = (widget.students.length + 1).toString();
@@ -1937,7 +1972,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
     );
   }
 
-  // ★新機能③：学校の場所（緯度・経度）を自由に設定するダイアログ
   void _showSchoolLocationSettingDialog(BuildContext context) {
     final firstStudent = widget.students.first;
     final double curLat = (firstStudent['schoolLat'] as num?)?.toDouble() ?? 35.681236;
@@ -2083,12 +2117,23 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
               children: [
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('教員専用 管理システム', style: TextStyle(color: Colors.white70, fontSize: 12)),
-                          Text('2年1組 スマホ管理ボード', style: TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
+                          Row(
+                            children: [
+                              Text('本日: ${widget.todayDateStr}', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(color: Colors.greenAccent.withOpacity(0.2), borderRadius: BorderRadius.circular(6)),
+                                child: const Text('🌅 毎朝自動リセット稼働中', style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          const Text('2年1組 スマホ管理ボード', style: TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
                         ],
                       ),
                     ),
@@ -2113,8 +2158,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                   ],
                 ),
                 const SizedBox(height: 12),
-
-                // ★先生用の管理ツールバー（生徒追加・学校位置設定・一括返却・朝リセット）
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
@@ -2138,16 +2181,14 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                       ),
                       const SizedBox(width: 8),
                       _buildActionChip(
-                        icon: Icons.refresh_rounded,
-                        label: '朝:全員リセット',
-                        onTap: widget.onResetAll,
+                        icon: Icons.wb_sunny_outlined,
+                        label: '手動で朝リセット',
+                        onTap: widget.onForceDailyReset,
                       ),
                     ],
                   ),
                 ),
-
                 const SizedBox(height: 14),
-                // 4つの集計カード（提出済・未提出・返却済・持参なし）
                 Row(
                   children: [
                     _buildStatCard('提出済', submittedCount, const Color(0xFF10B981)),
@@ -2182,8 +2223,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
             ),
           ),
         ),
-
-        // 絞り込みチップ
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: SingleChildScrollView(
@@ -2208,8 +2247,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
             ),
           ),
         ),
-
-        // 生徒一覧リスト
         Expanded(
           child: ListView.builder(
             padding: const EdgeInsets.all(16),
@@ -2243,7 +2280,6 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                     children: [
                       Text(name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                       const SizedBox(width: 4),
-                      // 名前編集アイコンボタン
                       InkWell(
                         onTap: () => _showAddOrEditStudentDialog(context, initialNumber: docId, initialName: name),
                         child: Padding(
