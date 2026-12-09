@@ -112,6 +112,7 @@ class _AppRootControllerState extends State<AppRootController> {
             'lng': 139.7660,
             'schoolLat': 35.681236,
             'schoolLng': 139.767125,
+            'isSosActive': false,
           },
           {
             'number': '2',
@@ -123,6 +124,7 @@ class _AppRootControllerState extends State<AppRootController> {
             'lng': 139.767125,
             'schoolLat': 35.681236,
             'schoolLng': 139.767125,
+            'isSosActive': false,
           },
           {
             'number': '3',
@@ -134,6 +136,7 @@ class _AppRootControllerState extends State<AppRootController> {
             'lng': 139.767125,
             'schoolLat': 35.681236,
             'schoolLng': 139.767125,
+            'isSosActive': false,
           },
           {
             'number': '4',
@@ -145,6 +148,7 @@ class _AppRootControllerState extends State<AppRootController> {
             'lng': 139.7650,
             'schoolLat': 35.681236,
             'schoolLng': 139.767125,
+            'isSosActive': false,
           },
           {
             'number': '5',
@@ -156,6 +160,7 @@ class _AppRootControllerState extends State<AppRootController> {
             'lng': 139.7685,
             'schoolLat': 35.681236,
             'schoolLng': 139.767125,
+            'isSosActive': false,
           },
         ];
         for (var s in initialStudents) {
@@ -190,6 +195,8 @@ class _AppRootControllerState extends State<AppRootController> {
             'status': '未提出',
             'gpsStatus': '登校前・登校中',
             'updatedAt': '--:--',
+            'isSosActive': false,
+            'sosTime': '',
           });
         }
 
@@ -208,6 +215,83 @@ class _AppRootControllerState extends State<AppRootController> {
     } catch (e) {
       debugPrint('日次自動リセットエラー: $e');
     }
+  }
+
+  // ★新機能：緊急SOSを発信（最新GPSを取得して保護者と先生へ即時通報！）
+  Future<void> _sendSosAlert(String studentId, String studentName) async {
+    final timeStr = _getCurrentTimeStr();
+    final todayStr = _getTodayDateStr();
+
+    double? latestLat;
+    double? latestLng;
+
+    try {
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.always || permission == LocationPermission.whileInUse) {
+        final pos = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high);
+        latestLat = pos.latitude;
+        latestLng = pos.longitude;
+      }
+    } catch (_) {}
+
+    final Map<String, dynamic> updateData = {
+      'isSosActive': true,
+      'sosTime': timeStr,
+      'gpsStatus': '🚨 SOS緊急発信中！',
+      'updatedAt': timeStr,
+    };
+    if (latestLat != null && latestLng != null) {
+      updateData['lat'] = latestLat;
+      updateData['lng'] = latestLng;
+    }
+
+    await _db.collection('students').doc(studentId).update(updateData);
+
+    await _db.collection('notifications').add({
+      'studentId': studentId,
+      'studentName': studentName,
+      'title': '🚨 【緊急SOS】$studentName からSOS発信がありました！',
+      'subtitle': latestLat != null
+          ? '緊急位置情報 (緯度:${latestLat.toStringAsFixed(4)}, 経度:${latestLng!.toStringAsFixed(4)})・直ちにマップと安全を確認してください'
+          : '生徒がSOSボタンを押しました。直ちにマップと安全を確認してください',
+      'time': timeStr,
+      'date': todayStr,
+      'type': 'sos',
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+
+    if (!mounted) return;
+    _showCustomSnackBar('🚨 緊急SOSを保護者と先生へ送信しました！安全な場所へ移動してください！', Colors.red.shade800);
+  }
+
+  // ★新機能：SOSの解除（安全確認完了）
+  Future<void> _resolveSosAlert(String studentId, String studentName, String resolvedBy) async {
+    final timeStr = _getCurrentTimeStr();
+    final todayStr = _getTodayDateStr();
+
+    await _db.collection('students').doc(studentId).update({
+      'isSosActive': false,
+      'sosTime': '',
+      'gpsStatus': '安全確認済（SOS解除）',
+      'updatedAt': timeStr,
+    });
+
+    await _db.collection('notifications').add({
+      'studentId': studentId,
+      'studentName': studentName,
+      'title': '✅ SOS警報が解除されました（安全確認済）',
+      'subtitle': '$resolvedBy により安全を確認・解除しました',
+      'time': timeStr,
+      'date': todayStr,
+      'type': 'sos_resolved',
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+
+    if (!mounted) return;
+    _showCustomSnackBar('✅ $studentName のSOS警報を解除しました（安全確認済）', Colors.teal.shade700);
   }
 
   Future<void> _startAutoGpsTracking(String studentId, String studentName) async {
@@ -289,6 +373,7 @@ class _AppRootControllerState extends State<AppRootController> {
     final double schoolLng = (currentData['schoolLng'] as num?)?.toDouble() ?? _schoolLng;
     final String prevGpsStatus = currentData['gpsStatus'] ?? '';
     final String currentStatus = currentData['status'] ?? '未提出';
+    final bool isSos = currentData['isSosActive'] == true;
 
     final double distance = Geolocator.distanceBetween(
       pos.latitude,
@@ -299,7 +384,9 @@ class _AppRootControllerState extends State<AppRootController> {
 
     final bool isArrived = distance <= 150;
     String newGpsStatus;
-    if (currentStatus == '返却済') {
+    if (isSos) {
+      newGpsStatus = '🚨 SOS緊急発信中！';
+    } else if (currentStatus == '返却済') {
       newGpsStatus = '下校中（学校から ${distance.toInt()}m）';
     } else {
       newGpsStatus = isArrived ? '学校到着済' : '登校中（学校まで ${distance.toInt()}m）';
@@ -321,7 +408,7 @@ class _AppRootControllerState extends State<AppRootController> {
       });
     }
 
-    if ((isArrived && !prevGpsStatus.contains('到着') && currentStatus != '返却済') || isRemoteRequested) {
+    if ((isArrived && !prevGpsStatus.contains('到着') && currentStatus != '返却済' && !isSos) || isRemoteRequested) {
       await _db.collection('notifications').add({
         'studentId': studentId,
         'studentName': studentName,
@@ -500,6 +587,7 @@ class _AppRootControllerState extends State<AppRootController> {
         'lng': _schoolLng - 0.001,
         'schoolLat': _schoolLat,
         'schoolLng': _schoolLng,
+        'isSosActive': false,
       });
       if (!mounted) return;
       _showCustomSnackBar('➕ $number番「$name」さんを名簿に追加しました！', Colors.teal);
@@ -560,6 +648,8 @@ class _AppRootControllerState extends State<AppRootController> {
             gpsStatusMessage: _gpsStatusMessage,
             onQrScanned: (code) => _submitPhone(_loggedInStudentId, currentName, code),
             onReturnPhone: () => _returnPhoneForDismissal(_loggedInStudentId, currentName),
+            onSendSos: () => _sendSosAlert(_loggedInStudentId, currentName),
+            onResolveSos: () => _resolveSosAlert(_loggedInStudentId, currentName, '生徒本人'),
             onLogout: _logout,
           );
         } else if (_currentAppMode == 'parent') {
@@ -569,6 +659,7 @@ class _AppRootControllerState extends State<AppRootController> {
             db: _db,
             onReportNoPhone: () => _reportNoPhone(_loggedInStudentId, currentName),
             onTriggerRemoteGps: () => _parentTriggerLocationCheck(_loggedInStudentId, currentName),
+            onResolveSos: () => _resolveSosAlert(_loggedInStudentId, currentName, '保護者'),
             onSetHereAsSchool: _setCurrentPlaceAsSchool,
             onLogout: _logout,
           );
@@ -583,6 +674,7 @@ class _AppRootControllerState extends State<AppRootController> {
             onDeleteStudent: _deleteStudent,
             onUpdateSchoolLocation: _updateSchoolLocation,
             onSetCurrentAsSchool: _setCurrentPlaceAsSchool,
+            onResolveSos: (docId, name) => _resolveSosAlert(docId, name, '担任教員'),
             onLogout: _logout,
           );
         } else {
@@ -792,6 +884,8 @@ class AppLauncherPortalScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final sosCount = students.where((s) => s['isSosActive'] == true).length;
+
     return Scaffold(
       backgroundColor: const Color(0xFFF4F7FB),
       body: SafeArea(
@@ -800,7 +894,29 @@ class AppLauncherPortalScreen extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const SizedBox(height: 20),
+              if (sosCount > 0) ...[
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.red.shade700,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 28),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '🚨 現在 $sosCount名 の生徒がSOSを発信中です！保護者・教員アプリで確認してください！',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
               Center(
                 child: Container(
                   padding: const EdgeInsets.all(20),
@@ -822,22 +938,23 @@ class AppLauncherPortalScreen extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               const Text(
-                'ご利用になる専用アプリを選択してください。\n毎朝0:00に提出状況と通知履歴が自動リセットされます。',
+                'ご利用になる専用アプリを選択してください。\n緊急SOS通報・GPS見守り・毎朝自動リセット搭載。',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: Colors.black54, height: 1.5),
               ),
-              const SizedBox(height: 36),
+              const SizedBox(height: 30),
               _buildAppSelectCard(
                 title: '生徒用アプリ',
-                subtitle: 'GPS自動発信・朝のQR預け入れ・下校時の返却チェック',
+                subtitle: 'GPS自動発信・QR預け入れ・緊急SOS通報ボタン',
                 icon: Icons.face_rounded,
                 gradientColors: const [Color(0xFF1E40AF), Color(0xFF3B82F6)],
+                badgeText: 'SOS搭載',
                 onTap: () => _showStudentSelectDialog(context, false),
               ),
               const SizedBox(height: 16),
               _buildAppSelectCard(
                 title: '保護者用アプリ',
-                subtitle: 'リアルタイム見守りマップ（地図）・本日の通知履歴',
+                subtitle: 'リアルタイム地図・SOS緊急警報受信・本日の通知',
                 icon: Icons.family_restroom_rounded,
                 gradientColors: const [Color(0xFF0F766E), Color(0xFF14B8A6)],
                 badgeText: '地図搭載',
@@ -846,7 +963,7 @@ class AppLauncherPortalScreen extends StatelessWidget {
               const SizedBox(height: 16),
               _buildAppSelectCard(
                 title: '教員用 管理システム',
-                subtitle: '毎朝自動リセット・名簿編集・学校位置の設定',
+                subtitle: 'SOS即時警報・毎朝自動リセット・名簿＆学校位置管理',
                 icon: Icons.admin_panel_settings_rounded,
                 gradientColors: const [Color(0xFF4C1D95), Color(0xFF7C3AED)],
                 badgeText: '要暗証番号',
@@ -933,6 +1050,8 @@ class StudentHomeScreen extends StatelessWidget {
   final String gpsStatusMessage;
   final Function(String) onQrScanned;
   final VoidCallback onReturnPhone;
+  final VoidCallback onSendSos;
+  final VoidCallback onResolveSos;
   final VoidCallback onLogout;
 
   const StudentHomeScreen({
@@ -942,6 +1061,8 @@ class StudentHomeScreen extends StatelessWidget {
     required this.gpsStatusMessage,
     required this.onQrScanned,
     required this.onReturnPhone,
+    required this.onSendSos,
+    required this.onResolveSos,
     required this.onLogout,
   });
 
@@ -959,12 +1080,55 @@ class StudentHomeScreen extends StatelessWidget {
     }
   }
 
+  void _confirmSosDialog(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        backgroundColor: Colors.red.shade50,
+        title: Row(
+          children: [
+            Icon(Icons.sos_rounded, color: Colors.red.shade700, size: 32),
+            const SizedBox(width: 8),
+            Text('緊急SOSを発信しますか？', style: TextStyle(color: Colors.red.shade900, fontWeight: FontWeight.bold, fontSize: 18)),
+          ],
+        ),
+        content: const Text(
+          '今いる場所の位置情報（GPS）と一緒に、保護者と学校の先生へ緊急SOS通知を送ります。\n危険を感じた時や助けが必要な時に押してください。',
+          style: TextStyle(fontSize: 13, color: Colors.black87, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('キャンセル', style: TextStyle(color: Colors.black54)),
+          ),
+          ElevatedButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              onSendSos();
+            },
+            icon: const Icon(Icons.notifications_active_rounded),
+            label: const Text('今すぐSOSを発信する！', style: TextStyle(fontWeight: FontWeight.bold)),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final String status = student['status'] ?? '未提出';
     final String gpsStatus = student['gpsStatus'] ?? '';
     final bool isArrived = gpsStatus.contains('到着') || status == '提出済';
     final bool isDismissed = status == '返却済';
+    final bool isSosActive = student['isSosActive'] == true;
+    final String sosTime = student['sosTime'] ?? '';
 
     Color statusColor;
     Color statusBgColor;
@@ -997,13 +1161,15 @@ class StudentHomeScreen extends StatelessWidget {
       children: [
         Container(
           padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: LinearGradient(
-              colors: [Color(0xFF1E40AF), Color(0xFF3B82F6)],
+              colors: isSosActive
+                  ? [Colors.red.shade900, Colors.red.shade600]
+                  : [const Color(0xFF1E40AF), const Color(0xFF3B82F6)],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.only(
+            borderRadius: const BorderRadius.only(
               bottomLeft: Radius.circular(28),
               bottomRight: Radius.circular(28),
             ),
@@ -1015,14 +1181,17 @@ class StudentHomeScreen extends StatelessWidget {
                 CircleAvatar(
                   radius: 24,
                   backgroundColor: Colors.white.withOpacity(0.2),
-                  child: const Icon(Icons.person, color: Colors.white, size: 28),
+                  child: Icon(isSosActive ? Icons.sos_rounded : Icons.person, color: Colors.white, size: 28),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('2年1組 生徒専用アプリ', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                      Text(
+                        isSosActive ? '🚨 緊急SOS発信中 ($sosTime〜)' : '2年1組 生徒専用アプリ',
+                        style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
                       Text(
                         '${student['number']}番  ${student['name']}',
                         style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
@@ -1049,8 +1218,83 @@ class StudentHomeScreen extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (isSosActive) ...[
+                  Container(
+                    padding: const EdgeInsets.all(18),
+                    margin: const EdgeInsets.only(bottom: 18),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade700,
+                      borderRadius: BorderRadius.circular(20),
+                      boxShadow: [
+                        BoxShadow(color: Colors.red.withOpacity(0.4), blurRadius: 16, offset: const Offset(0, 6)),
+                      ],
+                    ),
+                    child: Column(
+                      children: [
+                        const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.warning_amber_rounded, color: Colors.white, size: 28),
+                            SizedBox(width: 8),
+                            Text('🚨 緊急SOSを発信中！', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          '保護者と先生に現在地とSOSを通報しました。\n近くの安全な場所（コンビニ・交番・家など）へ移動してください。',
+                          style: TextStyle(color: Colors.white, fontSize: 12),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 14),
+                        SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton.icon(
+                            onPressed: onResolveSos,
+                            icon: const Icon(Icons.check_circle_outline),
+                            label: const Text('安全が確認できた（SOSを解除する）', style: TextStyle(fontWeight: FontWeight.bold)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: Colors.red.shade800,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ] else ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 18),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      gradient: LinearGradient(colors: [Colors.red.shade600, Colors.red.shade800]),
+                      boxShadow: [
+                        BoxShadow(color: Colors.red.withOpacity(0.35), blurRadius: 14, offset: const Offset(0, 5)),
+                      ],
+                    ),
+                    child: ElevatedButton.icon(
+                      onPressed: () => _confirmSosDialog(context),
+                      icon: const Icon(Icons.sos_rounded, size: 32),
+                      label: const Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('緊急SOSを発信する', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900)),
+                          Text('危険を感じたらここを押す（保護者と先生へ即時通報）', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                        ],
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
+                        backgroundColor: Colors.transparent,
+                        shadowColor: Colors.transparent,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      ),
+                    ),
+                  ),
+                ],
                 Container(
-                  padding: const EdgeInsets.all(22),
+                  padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(24),
@@ -1062,29 +1306,29 @@ class StudentHomeScreen extends StatelessWidget {
                   child: Column(
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(14),
+                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(color: statusBgColor, shape: BoxShape.circle),
-                        child: Icon(statusIcon, size: 42, color: statusColor),
+                        child: Icon(statusIcon, size: 36, color: statusColor),
                       ),
-                      const SizedBox(height: 12),
-                      const Text('本日のスマホ管理ステータス', style: TextStyle(fontSize: 13, color: Colors.grey)),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 10),
+                      const Text('本日のスマホ管理ステータス', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                      const SizedBox(height: 2),
                       Text(
                         status,
-                        style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, color: statusColor),
+                        style: TextStyle(fontSize: 28, fontWeight: FontWeight.w900, color: statusColor),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
                       Text(
                         statusSubText,
-                        style: TextStyle(fontSize: 13, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
                         textAlign: TextAlign.center,
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: 16),
                 Container(
-                  padding: const EdgeInsets.all(20),
+                  padding: const EdgeInsets.all(18),
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(24),
@@ -1114,7 +1358,7 @@ class StudentHomeScreen extends StatelessWidget {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 16),
                       Row(
                         children: [
                           _buildStepNode(Icons.home_rounded, '自宅出発', true),
@@ -1126,38 +1370,26 @@ class StudentHomeScreen extends StatelessWidget {
                           _buildStepNode(Icons.backpack_rounded, '下校中', isDismissed),
                         ],
                       ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 14),
                       Container(
                         width: double.infinity,
-                        padding: const EdgeInsets.all(14),
+                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: const Color(0xFFF8FAFC),
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(color: Colors.blue.shade100),
                         ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(gpsStatusMessage, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
-                            const SizedBox(height: 4),
-                            const Text(
-                              '※生徒側での位置送信操作は不要です。保護者のマップにリアルタイムで自動共有されています。',
-                              style: TextStyle(fontSize: 11, color: Colors.black54),
-                            ),
-                          ],
-                        ),
+                        child: Text(gpsStatusMessage, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 20),
                 if (status == '提出済') ...[
                   Container(
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(20),
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFFEA580C), Color(0xFFD97706)],
-                      ),
+                      gradient: const LinearGradient(colors: [Color(0xFFEA580C), Color(0xFFD97706)]),
                       boxShadow: [
                         BoxShadow(color: const Color(0xFFEA580C).withOpacity(0.35), blurRadius: 16, offset: const Offset(0, 6)),
                       ],
@@ -1167,7 +1399,7 @@ class StudentHomeScreen extends StatelessWidget {
                       icon: const Icon(Icons.backpack_rounded, size: 28),
                       label: const Text('【下校時】スマホを受け取って下校する', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                       style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        padding: const EdgeInsets.symmetric(vertical: 18),
                         backgroundColor: Colors.transparent,
                         shadowColor: Colors.transparent,
                         foregroundColor: Colors.white,
@@ -1179,9 +1411,7 @@ class StudentHomeScreen extends StatelessWidget {
                   Container(
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(20),
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF2563EB), Color(0xFF1D4ED8)],
-                      ),
+                      gradient: const LinearGradient(colors: [Color(0xFF2563EB), Color(0xFF1D4ED8)]),
                       boxShadow: [
                         BoxShadow(color: const Color(0xFF2563EB).withOpacity(0.35), blurRadius: 16, offset: const Offset(0, 6)),
                       ],
@@ -1191,7 +1421,7 @@ class StudentHomeScreen extends StatelessWidget {
                       icon: const Icon(Icons.camera_alt_rounded, size: 28),
                       label: const Text('【登校時】カメラで教室QRを読んで預ける', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                       style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        padding: const EdgeInsets.symmetric(vertical: 18),
                         backgroundColor: Colors.transparent,
                         shadowColor: Colors.transparent,
                         foregroundColor: Colors.white,
@@ -1363,6 +1593,7 @@ class ParentHomeScreen extends StatefulWidget {
   final FirebaseFirestore db;
   final VoidCallback onReportNoPhone;
   final VoidCallback onTriggerRemoteGps;
+  final VoidCallback onResolveSos;
   final VoidCallback onSetHereAsSchool;
   final VoidCallback onLogout;
 
@@ -1373,6 +1604,7 @@ class ParentHomeScreen extends StatefulWidget {
     required this.db,
     required this.onReportNoPhone,
     required this.onTriggerRemoteGps,
+    required this.onResolveSos,
     required this.onSetHereAsSchool,
     required this.onLogout,
   });
@@ -1390,6 +1622,8 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
     final String studentName = widget.student['name'] ?? '';
     final String updatedAt = widget.student['updatedAt'] ?? '--:--';
     final String schoolName = widget.student['schoolName'] ?? '中学校';
+    final bool isSosActive = widget.student['isSosActive'] == true;
+    final String sosTime = widget.student['sosTime'] ?? '';
 
     final double studentLat = (widget.student['lat'] as num?)?.toDouble() ?? 35.6815;
     final double studentLng = (widget.student['lng'] as num?)?.toDouble() ?? 139.7660;
@@ -1409,13 +1643,15 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
       children: [
         Container(
           padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: LinearGradient(
-              colors: [Color(0xFF0F766E), Color(0xFF14B8A6)],
+              colors: isSosActive
+                  ? [Colors.red.shade900, Colors.red.shade600]
+                  : [const Color(0xFF0F766E), const Color(0xFF14B8A6)],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.only(
+            borderRadius: const BorderRadius.only(
               bottomLeft: Radius.circular(28),
               bottomRight: Radius.circular(28),
             ),
@@ -1429,14 +1665,17 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                     CircleAvatar(
                       radius: 20,
                       backgroundColor: Colors.white.withOpacity(0.2),
-                      child: const Icon(Icons.family_restroom, color: Colors.white, size: 24),
+                      child: Icon(isSosActive ? Icons.sos_rounded : Icons.family_restroom, color: Colors.white, size: 24),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('保護者専用 リアルタイムGPS見守り', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                          Text(
+                            isSosActive ? '🚨 緊急SOS警報を受信しました！' : '保護者専用 リアルタイムGPS見守り',
+                            style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.bold),
+                          ),
                           Text(
                             '$studentName の保護者様',
                             style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
@@ -1485,7 +1724,11 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                         decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12)),
                         child: Text(
                           'スマホ: $status',
-                          style: const TextStyle(color: Color(0xFF0F766E), fontWeight: FontWeight.bold, fontSize: 11),
+                          style: TextStyle(
+                            color: isSosActive ? Colors.red.shade900 : const Color(0xFF0F766E),
+                            fontWeight: FontWeight.bold,
+                            fontSize: 11,
+                          ),
                         ),
                       ),
                     ],
@@ -1501,10 +1744,60 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (isSosActive) ...[
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    margin: const EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade700,
+                      borderRadius: BorderRadius.circular(20),
+                      boxShadow: [
+                        BoxShadow(color: Colors.red.withOpacity(0.4), blurRadius: 16, offset: const Offset(0, 6)),
+                      ],
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.notifications_active_rounded, color: Colors.white, size: 26),
+                            const SizedBox(width: 8),
+                            Text(
+                              '🚨 $studentName がSOSを発信しました！',
+                              style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '発信時刻: $sosTime ／ 下の地図でお子様の現在地を至急ご確認ください！\n（学校の先生にも同時に通知されています）',
+                          style: const TextStyle(color: Colors.white, fontSize: 12),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton.icon(
+                            onPressed: widget.onResolveSos,
+                            icon: const Icon(Icons.verified_user_rounded),
+                            label: const Text('安全を確認した（SOS警報を解除する）', style: TextStyle(fontWeight: FontWeight.bold)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: Colors.red.shade800,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 Container(
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(24),
+                    border: isSosActive ? Border.all(color: Colors.red, width: 3) : null,
                     boxShadow: [
                       BoxShadow(color: Colors.black.withOpacity(0.06), blurRadius: 16, offset: const Offset(0, 6)),
                     ],
@@ -1515,7 +1808,7 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                         padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
                         child: Row(
                           children: [
-                            const Icon(Icons.map_rounded, color: Color(0xFF0F766E), size: 20),
+                            Icon(Icons.map_rounded, color: isSosActive ? Colors.red : const Color(0xFF0F766E), size: 20),
                             const SizedBox(width: 6),
                             Text('$studentName の現在地マップ', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
                             const Spacer(),
@@ -1524,7 +1817,7 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                               icon: const Icon(Icons.radar_rounded, size: 16),
                               label: const Text('今すぐ現在地を測る', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                               style: ElevatedButton.styleFrom(
-                                backgroundColor: const Color(0xFF0F766E),
+                                backgroundColor: isSosActive ? Colors.red.shade700 : const Color(0xFF0F766E),
                                 foregroundColor: Colors.white,
                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1534,7 +1827,7 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                         ),
                       ),
                       ClipRRect(
-                        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(24)),
+                        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(21)),
                         child: SizedBox(
                           height: 250,
                           child: Stack(
@@ -1560,6 +1853,15 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                                         borderColor: Colors.blue,
                                         borderStrokeWidth: 2,
                                       ),
+                                      if (isSosActive)
+                                        CircleMarker(
+                                          point: studentPos,
+                                          radius: 80,
+                                          useRadiusInMeter: true,
+                                          color: Colors.red.withOpacity(0.28),
+                                          borderColor: Colors.red,
+                                          borderStrokeWidth: 3,
+                                        ),
                                     ],
                                   ),
                                   MarkerLayer(
@@ -1588,23 +1890,27 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                                       ),
                                       Marker(
                                         point: studentPos,
-                                        width: 110,
-                                        height: 70,
+                                        width: 130,
+                                        height: 75,
                                         child: Column(
                                           children: [
                                             Container(
                                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                               decoration: BoxDecoration(
-                                                color: const Color(0xFFE11D48),
+                                                color: isSosActive ? Colors.red.shade800 : const Color(0xFFE11D48),
                                                 borderRadius: BorderRadius.circular(10),
                                                 boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
                                               ),
                                               child: Text(
-                                                '👦 $studentName',
+                                                isSosActive ? '🚨 SOS: $studentName' : '👦 $studentName',
                                                 style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
                                               ),
                                             ),
-                                            const Icon(Icons.person_pin_circle_rounded, color: Color(0xFFE11D48), size: 38),
+                                            Icon(
+                                              isSosActive ? Icons.sos_rounded : Icons.person_pin_circle_rounded,
+                                              color: Colors.red.shade700,
+                                              size: 40,
+                                            ),
                                           ],
                                         ),
                                       ),
@@ -1735,7 +2041,13 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
     IconData icon;
     Color color;
 
-    if (type == 'check') {
+    if (type == 'sos') {
+      icon = Icons.sos_rounded;
+      color = Colors.red.shade700;
+    } else if (type == 'sos_resolved') {
+      icon = Icons.verified_user_rounded;
+      color = Colors.teal;
+    } else if (type == 'check') {
       icon = Icons.qr_code_rounded;
       color = Colors.purple;
     } else if (type == 'return') {
@@ -1760,7 +2072,7 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
             children: [
               Container(
                 padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(color: color.withOpacity(0.12), shape: BoxShape.circle),
+                decoration: BoxDecoration(color: color.withOpacity(0.15), shape: BoxShape.circle),
                 child: Icon(icon, color: color, size: 16),
               ),
               if (!isLast)
@@ -1778,7 +2090,14 @@ class _ParentHomeScreenState extends State<ParentHomeScreen> {
                 children: [
                   Text(note['time'] ?? '', style: const TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold)),
                   const SizedBox(height: 2),
-                  Text(note['title'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  Text(
+                    note['title'] ?? '',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                      color: type == 'sos' ? Colors.red.shade800 : Colors.black87,
+                    ),
+                  ),
                   if (note['subtitle'] != null)
                     Text(note['subtitle'], style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
                 ],
@@ -1801,6 +2120,7 @@ class TeacherHomeScreen extends StatefulWidget {
   final Function(String, String) onDeleteStudent;
   final Function(double, double, String) onUpdateSchoolLocation;
   final VoidCallback onSetCurrentAsSchool;
+  final Function(String, String) onResolveSos;
   final VoidCallback onLogout;
 
   const TeacherHomeScreen({
@@ -1814,6 +2134,7 @@ class TeacherHomeScreen extends StatefulWidget {
     required this.onDeleteStudent,
     required this.onUpdateSchoolLocation,
     required this.onSetCurrentAsSchool,
+    required this.onResolveSos,
     required this.onLogout,
   });
 
@@ -1823,6 +2144,122 @@ class TeacherHomeScreen extends StatefulWidget {
 
 class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
   String _filter = 'すべて';
+
+  // ★先生がSOS発信中の生徒の正確な居場所を地図で確認するポップアップ
+  void _showSosLocationMapDialog(BuildContext context, Map<String, dynamic> student) {
+    final String name = student['name'] ?? '';
+    final String docId = student['number'].toString();
+    final String sosTime = student['sosTime'] ?? '';
+    final double lat = (student['lat'] as num?)?.toDouble() ?? 35.6815;
+    final double lng = (student['lng'] as num?)?.toDouble() ?? 139.7660;
+    final LatLng pos = LatLng(lat, lng);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.sos_rounded, color: Colors.red.shade700, size: 28),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('🚨 $name のSOS発信場所', style: TextStyle(color: Colors.red.shade900, fontWeight: FontWeight.bold, fontSize: 17)),
+                          Text('発信時刻: $sosTime / 緯度:${lat.toStringAsFixed(4)}, 経度:${lng.toStringAsFixed(4)}', style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: SizedBox(
+                    height: 260,
+                    child: FlutterMap(
+                      options: MapOptions(initialCenter: pos, initialZoom: 16.5),
+                      children: [
+                        TileLayer(
+                          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                          userAgentPackageName: 'com.example.school_phone_app',
+                        ),
+                        CircleLayer(
+                          circles: [
+                            CircleMarker(
+                              point: pos,
+                              radius: 80,
+                              useRadiusInMeter: true,
+                              color: Colors.red.withOpacity(0.28),
+                              borderColor: Colors.red,
+                              borderStrokeWidth: 3,
+                            ),
+                          ],
+                        ),
+                        MarkerLayer(
+                          markers: [
+                            Marker(
+                              point: pos,
+                              width: 130,
+                              height: 75,
+                              child: Column(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(color: Colors.red.shade800, borderRadius: BorderRadius.circular(10)),
+                                    child: Text('🚨 SOS: $name', style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold)),
+                                  ),
+                                  Icon(Icons.sos_rounded, color: Colors.red.shade700, size: 40),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('閉じる'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          widget.onResolveSos(docId, name);
+                        },
+                        icon: const Icon(Icons.check_circle, size: 18),
+                        label: const Text('安全確認・解除'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.teal.shade700,
+                          foregroundColor: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   void _showClassroomQrDialog(BuildContext context) {
     showDialog(
@@ -2089,6 +2526,7 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
     final int unsubmittedCount = widget.students.where((s) => s['status'] == '未提出').length;
     final int returnedCount = widget.students.where((s) => s['status'] == '返却済').length;
     final int noPhoneCount = widget.students.where((s) => s['status'] == '本日持参なし').length;
+    final sosStudents = widget.students.where((s) => s['isSosActive'] == true).toList();
 
     final double progress = total == 0 ? 0 : (submittedCount + returnedCount + noPhoneCount) / total;
 
@@ -2100,13 +2538,15 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
       children: [
         Container(
           padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: LinearGradient(
-              colors: [Color(0xFF4C1D95), Color(0xFF7C3AED)],
+              colors: sosStudents.isNotEmpty
+                  ? [Colors.red.shade900, Colors.red.shade600]
+                  : [const Color(0xFF4C1D95), const Color(0xFF7C3AED)],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.only(
+            borderRadius: const BorderRadius.only(
               bottomLeft: Radius.circular(28),
               bottomRight: Radius.circular(28),
             ),
@@ -2223,6 +2663,63 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
             ),
           ),
         ),
+
+        // ★SOS緊急警報エリア（SOS発信中の生徒がいれば最上部に真っ赤な緊急ボックスを表示！）
+        if (sosStudents.isNotEmpty)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.red.shade700,
+              borderRadius: BorderRadius.circular(18),
+              boxShadow: [BoxShadow(color: Colors.red.withOpacity(0.35), blurRadius: 12)],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.notifications_active_rounded, color: Colors.white, size: 22),
+                    SizedBox(width: 6),
+                    Text('🚨 緊急SOS警報を受信中！', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ...sosStudents.map((s) {
+                  return Container(
+                    margin: const EdgeInsets.only(top: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12)),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('${s['number']}番 ${s['name']}', style: TextStyle(color: Colors.red.shade900, fontWeight: FontWeight.bold, fontSize: 15)),
+                              Text('発信時刻: ${s['sosTime'] ?? '--:--'}', style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                            ],
+                          ),
+                        ),
+                        ElevatedButton.icon(
+                          onPressed: () => _showSosLocationMapDialog(context, s),
+                          icon: const Icon(Icons.map_rounded, size: 15),
+                          label: const Text('地図で確認', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.red.shade700,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: SingleChildScrollView(
@@ -2256,12 +2753,14 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
               final docId = student['number'].toString();
               final name = student['name'] ?? '';
               final status = student['status'] ?? '未提出';
+              final bool isSos = student['isSosActive'] == true;
 
               return Container(
                 margin: const EdgeInsets.only(bottom: 10),
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: isSos ? Colors.red.shade50 : Colors.white,
                   borderRadius: BorderRadius.circular(18),
+                  border: isSos ? Border.all(color: Colors.red, width: 2) : null,
                   boxShadow: [
                     BoxShadow(color: Colors.black.withOpacity(0.03), blurRadius: 8, offset: const Offset(0, 2)),
                   ],
@@ -2270,15 +2769,17 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                   contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                   leading: CircleAvatar(
                     radius: 20,
-                    backgroundColor: const Color(0xFFEDE9FE),
-                    child: Text(
-                      docId,
-                      style: const TextStyle(color: Color(0xFF5B21B6), fontWeight: FontWeight.bold, fontSize: 15),
-                    ),
+                    backgroundColor: isSos ? Colors.red : const Color(0xFFEDE9FE),
+                    child: isSos
+                        ? const Icon(Icons.sos_rounded, color: Colors.white, size: 22)
+                        : Text(
+                            docId,
+                            style: const TextStyle(color: Color(0xFF5B21B6), fontWeight: FontWeight.bold, fontSize: 15),
+                          ),
                   ),
                   title: Row(
                     children: [
-                      Text(name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                      Text(name, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: isSos ? Colors.red.shade900 : Colors.black87)),
                       const SizedBox(width: 4),
                       InkWell(
                         onTap: () => _showAddOrEditStudentDialog(context, initialNumber: docId, initialName: name),
@@ -2291,19 +2792,25 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                   ),
                   subtitle: Row(
                     children: [
-                      Icon(Icons.location_on, size: 13, color: Colors.grey.shade500),
+                      Icon(Icons.location_on, size: 13, color: isSos ? Colors.red : Colors.grey.shade500),
                       const SizedBox(width: 3),
                       Expanded(
                         child: Text(
                           student['gpsStatus'] ?? '',
-                          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                          style: TextStyle(fontSize: 12, color: isSos ? Colors.red.shade800 : Colors.grey.shade600, fontWeight: isSos ? FontWeight.bold : FontWeight.normal),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
                     ],
                   ),
-                  trailing: _buildStatusBadge(status),
-                  onTap: () => _showStatusChangeSheet(context, docId, name),
+                  trailing: isSos
+                      ? ElevatedButton(
+                          onPressed: () => _showSosLocationMapDialog(context, student),
+                          style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 10)),
+                          child: const Text('SOS地図', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                        )
+                      : _buildStatusBadge(status),
+                  onTap: () => isSos ? _showSosLocationMapDialog(context, student) : _showStatusChangeSheet(context, docId, name),
                 ),
               );
             },
